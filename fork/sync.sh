@@ -16,10 +16,10 @@ nogit=(env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1)
 # builds differ"), so restart it on the installed binary. On macOS launchd runs it as an agent.
 # Fail loudly when a daemon still runs another build.
 ensure_daemon_build() {
-  local agent="gui/$(id -u)/sh.atuin.daemon" version build status
-  version=$(atuin --version)
-  build=${version##*(}
-  build=${build%)}
+  # The daemon reports the commit that it was built from. `atuin --version` can show an older
+  # commit: its build script reruns only when the plugin sources change.
+  local agent="gui/$(id -u)/sh.atuin.daemon" build status
+  build=$(git rev-parse HEAD)
   status=$(atuin daemon status 2>&1 || true)
   [[ "$status" != *"Daemon running"* || "$status" == *"+$build"* ]] && return 0
   if launchctl print "$agent" >/dev/null 2>&1; then
