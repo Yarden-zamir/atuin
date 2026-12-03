@@ -1239,7 +1239,7 @@ fn steps_keep_their_original_times(
         msg(Role::Tool, vec![answer("c2", "fn a() {}")], 50),
         msg(Role::Assistant, vec![text("Fixed.")], 60),
     ]);
-    let c = continue_in(CLAUDE, &original, None, target).unwrap();
+    let c = continue_in(CLAUDE, &original, None, target, DEFAULT_MAX_BYTES).unwrap();
     let times: Vec<_> = c.session.messages.iter().map(|m| m.timestamp).collect();
     for at in [20, 40, 60] {
         let at = Timestamp::from_second(at).unwrap();
