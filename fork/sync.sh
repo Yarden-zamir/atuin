@@ -37,6 +37,18 @@ ensure_daemon_build() {
   exit 3
 }
 
+# Keep the shared build folder bounded: the install needs no release output once it is done, and
+# the debug output of other worktrees and old commits grows without limit.
+max_target_kib=$((10 * 1024 * 1024))
+trim_target() {
+  local target
+  target=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
+  "${nogit[@]}" cargo clean --quiet --release
+  if [ -d "$target" ] && [ "$(du -sk "$target" | cut -f1)" -gt "$max_target_kib" ]; then
+    "${nogit[@]}" cargo clean --quiet
+  fi
+}
+
 git fetch --quiet origin
 git fetch --quiet fork
 gh repo sync Yarden-zamir/atuin --branch main
@@ -54,6 +66,7 @@ installed=$(cat "$stamp" 2>/dev/null || true)
 if [ "$(git rev-parse HEAD)" = "$before" ] && [ "$(git rev-parse HEAD)" = "$(git rev-parse fork/yarden 2>/dev/null)" ] \
   && [ "$installed" = "$(git rev-parse HEAD)" ]; then
   ensure_daemon_build
+  trim_target
   echo "up to date: $(git log -1 --format='%h %s')"
   exit 0
 fi
@@ -71,4 +84,5 @@ git push --quiet --force-with-lease fork yarden
 "${nogit[@]}" cargo install --locked --quiet --path crates/atuin
 mkdir -p "$(dirname "$stamp")" && git rev-parse HEAD > "$stamp"
 ensure_daemon_build
+trim_target
 echo "installed: commit $(git log -1 --format='%h %s')"
