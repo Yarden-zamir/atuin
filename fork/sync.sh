@@ -120,7 +120,7 @@ crates=(-p atuin-common -p atuin-client -p atuin-server -p atuin-daemon)
   harnesstools::continuation extra_headers skip_stores upload_accepts header_variables reinstalling_keeps || exit 2
 
 git push --quiet --force-with-lease fork yarden
-"${gentle[@]}" cargo install --locked --quiet --root "$install_root" --path crates/atuin
+"${gentle[@]}" cargo install --locked --quiet --force --root "$install_root" --path crates/atuin
 mkdir -p "$(dirname "$stamp")" && git rev-parse HEAD > "$stamp"
 ensure_daemon_build
 trim_target
