@@ -26,8 +26,12 @@ ensure_daemon_build() {
   # commit: its build script reruns only when the plugin sources change.
   local agent="gui/$(id -u)/sh.atuin.daemon" build status
   build=$(git rev-parse HEAD)
+  # A daemon of another build answers "needs restart" and names this client's build too, as
+  # `ours=`: only its `Build:` line counts.
+  runs_build() { grep -Eq "^ *Build: +[^ ]*\+$build\$" <<<"$status"; }
   status=$(atuin daemon status 2>&1 || true)
-  [[ "$status" != *"Daemon running"* || "$status" == *"+$build"* ]] && return 0
+  [[ "$status" != *"Daemon running"* ]] && return 0
+  runs_build && return 0
   if launchctl print "$agent" >/dev/null 2>&1; then
     launchctl kickstart -k "$agent"
   else
@@ -35,7 +39,7 @@ ensure_daemon_build() {
   fi
   for _ in $(seq 20); do
     status=$(atuin daemon status 2>&1 || true)
-    [[ "$status" == *"+$build"* ]] && return 0
+    runs_build && return 0
     sleep 1
   done
   echo "the daemon does not run the installed build $build:" >&2
