@@ -57,8 +57,9 @@ check_daemon_headers() {
 # A failing sync goes unnoticed otherwise: the daemon only logs it.
 max_sync_age_hours=24
 check_last_sync() {
-  local meta="${XDG_DATA_HOME:-$HOME/.local/share}/atuin/meta.db" last age
-  [ -f "$meta" ] || return 0
+  local meta last age
+  meta=$(atuin info 2>/dev/null | sed -n "s/^meta db path: //p")
+  [ -f "$meta" ] || { echo "atuin info names no meta database, so the last sync is unknown" >&2; exit 5; }
   last=$(sqlite3 -readonly "$meta" "select value from meta where key = 'last_sync_time'")
   [ -n "$last" ] || return 0
   age=$(sqlite3 -readonly "$meta" \
