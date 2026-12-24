@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Rebase the `yarden` branch of the fork onto upstream main, test it, push it, and install it.
 # Exit codes: 0 done or already up to date, 1 rebase conflict (the rebase is aborted), 2 tests failed,
-# 3 the daemon does not run the installed build.
+# 3 the daemon does not run the installed build, 4 the daemon's plist lacks a variable that
+# `extra_headers_env` names, 5 atuin has not synced for a day.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -37,6 +38,36 @@ ensure_daemon_build() {
   exit 3
 }
 
+# Any client that finds the daemon stopped reinstalls its launchd agent with that client's
+# environment. Before the fix in this fork, an agent's shell without the header variables dropped
+# them, and every sync then hit the proxy's sign-in page. Names only: the values are secrets.
+check_daemon_headers() {
+  local plist="$HOME/Library/LaunchAgents/sh.atuin.daemon.plist" config missing=() name
+  config="${ATUIN_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/atuin}/config.toml"
+  [ -f "$plist" ] && [ -f "$config" ] || return 0
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    plutil -extract "EnvironmentVariables.$name" raw "$plist" >/dev/null 2>&1 || missing+=("$name")
+  done < <(yq -p toml -oy '.extra_headers_env // {} | .[]' "$config")
+  [ ${#missing[@]} -eq 0 ] && return 0
+  echo "the daemon's plist lacks ${missing[*]}: run \`atuin daemon restart\` from a login shell" >&2
+  exit 4
+}
+
+# A failing sync goes unnoticed otherwise: the daemon only logs it.
+max_sync_age_hours=24
+check_last_sync() {
+  local meta="${XDG_DATA_HOME:-$HOME/.local/share}/atuin/meta.db" last age
+  [ -f "$meta" ] || return 0
+  last=$(sqlite3 -readonly "$meta" "select value from meta where key = 'last_sync_time'")
+  [ -n "$last" ] || return 0
+  age=$(sqlite3 -readonly "$meta" \
+    "select cast((julianday('now') - julianday(value)) * 24 as integer) from meta where key = 'last_sync_time'")
+  [ "$age" -lt "$max_sync_age_hours" ] && return 0
+  echo "atuin has not synced since $last ($age hours); see ~/.atuin/logs or run \`atuin status\` from a login shell" >&2
+  exit 5
+}
+
 # Keep the shared build folder bounded: the install needs no release output once it is done, and
 # the debug output of other worktrees and old commits grows without limit.
 max_target_kib=$((10 * 1024 * 1024))
@@ -67,6 +98,8 @@ if [ "$(git rev-parse HEAD)" = "$before" ] && [ "$(git rev-parse HEAD)" = "$(git
   && [ "$installed" = "$(git rev-parse HEAD)" ]; then
   ensure_daemon_build
   trim_target
+  check_daemon_headers
+  check_last_sync
   echo "up to date: $(git log -1 --format='%h %s')"
   exit 0
 fi
@@ -75,14 +108,16 @@ fi
 # (continuation, each harness) compile only with them, and a new upstream test can call a function
 # that a patch changed. Then run only the tests of the patches: the full suite runs in upstream CI,
 # and some of its tests are flaky on this Mac.
-crates=(-p atuin-common -p atuin-client -p atuin-server)
+crates=(-p atuin-common -p atuin-client -p atuin-server -p atuin-daemon)
 "${nogit[@]}" cargo test --locked --quiet --all-features "${crates[@]}" --no-run || exit 2
 "${nogit[@]}" cargo test --locked --quiet --all-features "${crates[@]}" -- \
-  harnesstools::continuation extra_headers skip_stores upload_accepts || exit 2
+  harnesstools::continuation extra_headers skip_stores upload_accepts header_variables reinstalling_keeps || exit 2
 
 git push --quiet --force-with-lease fork yarden
 "${nogit[@]}" cargo install --locked --quiet --path crates/atuin
 mkdir -p "$(dirname "$stamp")" && git rev-parse HEAD > "$stamp"
 ensure_daemon_build
 trim_target
+check_daemon_headers
+check_last_sync
 echo "installed: commit $(git log -1 --format='%h %s')"
