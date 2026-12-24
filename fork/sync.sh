@@ -12,6 +12,11 @@ cd "$(dirname "$0")/.."
 # Tests and builds spawn git: keep the global hooks out of them. Git commands of this script
 # keep the global config, because it holds the credential helper for the push.
 nogit=(env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1)
+# Builds share the Mac with other agents: low priority and few parallel jobs.
+gentle=(nice -n 15 env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1)
+# Install over the atuin that runs, so that one binary stays: ~/.cargo on one Mac, ~/.local on
+# another.
+install_root=$(dirname "$(dirname "$(command -v atuin || echo "$HOME/.cargo/bin/atuin")")")
 
 # A daemon of another build refuses requests from this client (agents see "daemon and client
 # builds differ"), so restart it on the installed binary. On macOS launchd runs it as an agent.
@@ -110,12 +115,12 @@ fi
 # that a patch changed. Then run only the tests of the patches: the full suite runs in upstream CI,
 # and some of its tests are flaky on this Mac.
 crates=(-p atuin-common -p atuin-client -p atuin-server -p atuin-daemon)
-"${nogit[@]}" cargo test --locked --quiet --all-features "${crates[@]}" --no-run || exit 2
-"${nogit[@]}" cargo test --locked --quiet --all-features "${crates[@]}" -- \
+"${gentle[@]}" cargo test --locked --quiet --all-features "${crates[@]}" --no-run || exit 2
+"${gentle[@]}" cargo test --locked --quiet --all-features "${crates[@]}" -- \
   harnesstools::continuation extra_headers skip_stores upload_accepts header_variables reinstalling_keeps || exit 2
 
 git push --quiet --force-with-lease fork yarden
-"${nogit[@]}" cargo install --locked --quiet --path crates/atuin
+"${gentle[@]}" cargo install --locked --quiet --root "$install_root" --path crates/atuin
 mkdir -p "$(dirname "$stamp")" && git rev-parse HEAD > "$stamp"
 ensure_daemon_build
 trim_target
