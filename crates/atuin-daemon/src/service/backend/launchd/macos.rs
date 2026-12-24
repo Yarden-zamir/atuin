@@ -618,23 +618,32 @@ impl AgentPlist {
             path: logs.clone(),
             source,
         })?;
-        let config_variables = Self::config_variables()?;
+        let config = Self::config()?;
+        let headers = Self::header_variables(&config);
+        let mut config_variables = ShellExpanded::variables(&config);
+        config_variables.extend(headers.iter().cloned());
+        let client = Self::inherited(
+            // A plist holds only UTF-8, and `vars` would panic on anything else.
+            std::env::vars_os()
+                .filter_map(|(name, value)| {
+                    Some((name.into_string().ok()?, value.into_string().ok()?))
+                })
+                .collect(),
+            &config_variables,
+        );
+        let installed = Launchd::plist_path()
+            .ok()
+            .and_then(|path| Value::from_file(path).ok())
+            .and_then(Value::into_dictionary)
+            .unwrap_or_default();
         Ok(Self {
             exe,
             working_dir,
             stderr: logs.joined("daemon.stderr.log"),
-            // A plist holds only UTF-8, and `vars` would panic on anything else.
-            environment: Self::inherited(
-                std::env::vars_os()
-                    .filter_map(|(name, value)| {
-                        Some((name.into_string().ok()?, value.into_string().ok()?))
-                    })
-                    .collect(),
-                &config_variables,
-            )
-            .into_iter()
-            .chain([Self::tmpdir_env_pair()?])
-            .collect(),
+            environment: Self::keeping_headers(client, &installed, &headers)
+                .into_iter()
+                .chain([Self::tmpdir_env_pair()?])
+                .collect(),
         })
     }
 
@@ -650,17 +659,55 @@ impl AgentPlist {
         Ok(("TMPDIR".to_owned(), tmp))
     }
 
-    /// The variables the paths in the config expand, which the agent reads again: without them,
-    /// it couldn't load the config. Set as of this install, which `atuin daemon restart` repeats.
-    fn config_variables() -> Result<BTreeSet<String>, LaunchdError> {
+    /// The config file, whose paths expand variables the agent reads again: without them, it
+    /// couldn't load the config. Set as of this install, which `atuin daemon restart` repeats.
+    ///
+    /// Over the whole file, a variable named outside a path, such as in a comment, is inherited
+    /// for nothing, but none that a path expands is missed.
+    fn config() -> Result<String, LaunchdError> {
         let path = atuin_common::dirs::config_path("config.toml");
         match std::fs::read_to_string(&path) {
-            // Over the whole file, a variable named outside a path, such as in a comment, is
-            // inherited for nothing, but none that a path expands is missed.
-            Ok(config) => Ok(ShellExpanded::variables(&config)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+            Ok(config) => Ok(config),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(String::new()),
             Err(source) => Err(LaunchdError::Config { path, source }),
         }
+    }
+
+    /// The variables `extra_headers_env` in `config` reads sync headers from, such as the
+    /// credentials of a proxy in front of the server.
+    fn header_variables(config: &str) -> BTreeSet<String> {
+        let Ok(config) = config.parse::<toml::Table>() else {
+            return BTreeSet::new();
+        };
+        config
+            .get("extra_headers_env")
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flat_map(|headers| headers.values().filter_map(toml::Value::as_str))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// `client`'s variables, and those of `headers` that only the `installed` plist sets.
+    ///
+    /// Any client reinstalls the agent when it isn't running, such as an agent's shell, which
+    /// often lacks the variables a login shell exports. Without them, every sync would go out
+    /// without its headers until a login shell restarted the daemon.
+    fn keeping_headers(
+        mut client: Vec<(String, String)>,
+        installed: &Dictionary,
+        headers: &BTreeSet<String>,
+    ) -> Vec<(String, String)> {
+        let installed_env = installed.get("EnvironmentVariables").and_then(Value::as_dictionary);
+        for name in headers {
+            if client.iter().any(|(set, _)| set == name) {
+                continue;
+            }
+            if let Some(value) = installed_env.and_then(|env| env.get(name)?.as_string()) {
+                client.push((name.clone(), value.to_owned()));
+            }
+        }
+        client
     }
 
     /// The variables of `environment`, this client's, that the agent inherits, when the config's
@@ -849,6 +896,45 @@ mod tests {
             &[]
         };
         assert_eq!(names, expected);
+    }
+
+    #[rstest]
+    fn header_variables_are_the_values_of_extra_headers_env() {
+        let config = r#"
+            extra_headers_env = { "CF-Access-Client-Id" = "CF_ID", "CF-Access-Client-Secret" = "CF_SECRET" }
+            [sync]
+            records = true
+        "#;
+        let names = AgentPlist::header_variables(config);
+        assert_eq!(names, BTreeSet::from(["CF_ID".to_owned(), "CF_SECRET".to_owned()]));
+        assert!(AgentPlist::header_variables("not = [toml").is_empty());
+        assert!(AgentPlist::header_variables("").is_empty());
+    }
+
+    /// A client without the header variables keeps the installed agent's; one with them replaces
+    /// them; other variables of the installed agent don't come back.
+    #[rstest]
+    #[case::client_lacks_it(&[], Some("installed"))]
+    #[case::client_sets_it(&[("CF_ID", "client")], Some("client"))]
+    fn reinstalling_keeps_the_installed_header_variables(
+        #[case] client: &[(&str, &str)],
+        #[case] expected: Option<&str>,
+    ) {
+        let client = client.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect();
+        let env = Dictionary::from_iter([
+            ("CF_ID".to_owned(), Value::from("installed")),
+            ("ATUIN_SYNC_ADDRESS".to_owned(), Value::from("https://old")),
+        ]);
+        let installed =
+            Dictionary::from_iter([("EnvironmentVariables".to_owned(), Value::Dictionary(env))]);
+        let headers = BTreeSet::from(["CF_ID".to_owned(), "CF_MISSING".to_owned()]);
+
+        let kept = AgentPlist::keeping_headers(client, &installed, &headers);
+        let get = |name: &str| kept.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
+        assert_eq!(get("CF_ID"), expected);
+        assert_eq!(get("ATUIN_SYNC_ADDRESS"), None);
+        assert_eq!(get("CF_MISSING"), None);
+        assert_eq!(kept.len(), 1);
     }
 
     /// launchd holds no socket for the agent, and so creates no directory for one as root: the
