@@ -121,7 +121,8 @@ fi
 crates=(-p atuin-common -p atuin-client -p atuin-server -p atuin-daemon)
 "${gentle[@]}" cargo test --locked --quiet --all-features "${crates[@]}" --no-run || exit 2
 "${gentle[@]}" cargo test --locked --quiet --all-features "${crates[@]}" -- \
-  harnesstools::continuation extra_headers skip_stores upload_accepts header_variables reinstalling_keeps || exit 2
+  harnesstools::continuation extra_headers skip_stores upload_accepts header_variables reinstalling_keeps \
+  ai_session::database::index || exit 2
 
 git push --quiet --force-with-lease fork yarden
 "${gentle[@]}" cargo install --locked --quiet --force --root "$install_root" --path crates/atuin
