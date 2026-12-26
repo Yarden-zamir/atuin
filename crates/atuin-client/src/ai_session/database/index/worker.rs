@@ -6,12 +6,13 @@ use std::fs;
 use std::ops::Bound::Included;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use atuin_common::fs::lock::{LockError, LockMode, LockOptions};
 use atuin_common::fs::private;
 use itertools::Itertools as _;
 use rusqlite::{Connection, OpenFlags, params};
+use tantivy::index::SegmentComponent;
 use tantivy::query::doc_predicate_query::{DocPredicateQuery, FunctionPredicate};
 use tantivy::query::{BooleanQuery, RangeQuery};
 use tantivy::{Index, IndexSettings, IndexWriter, SegmentReader, TantivyDocument, Term};
@@ -21,7 +22,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::super::{AiSessionDatabase, Writer, folded_tokens, fts_fold};
-use super::{Cache, Commit, FIELDS, FORMAT, sort_order};
+use super::{Cache, Commit, FIELDS, FORMAT, Segments, sort_order};
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {
@@ -85,6 +86,7 @@ impl Indexer {
         let root = Cache::directory(&path);
         let mut last_check = None;
         let mut retry = Self::FIRST_RETRY;
+        let mut held = None;
         while pending.has_changed().is_ok() {
             pending.borrow_and_update();
             let validate =
@@ -94,24 +96,31 @@ impl Indexer {
                     let path = path.clone();
                     let root = root.clone();
                     let stop = pending.clone();
-                    tokio::task::spawn_blocking(move || refresh(&path, &root, validate, &stop))
-                        .await
-                        .map_err(Error::Panicked)
-                        .flatten()
+                    let held = held.take();
+                    tokio::task::spawn_blocking(move || {
+                        refresh(&path, &root, validate, &stop, held)
+                    })
+                    .await
+                    .map_err(Error::Panicked)
+                    .flatten()
                 }
                 Err(err) => Err(err.into()),
             };
             readers.clear();
-            if let Err(err) = result {
-                // A build that can't succeed, such as one on a full disk, costs as much as one that
-                // can. Damage can also be the cause, so check the files before using them again.
-                warn!(?err, ?retry, "could not update the thread search index");
-                last_check = None;
-                if Self::stopped(&mut pending, retry).await {
-                    break;
+            match result {
+                Ok(next) => held = next,
+                Err(err) => {
+                    // A build that can't succeed, such as one on a full disk, costs as much as one
+                    // that can. Damage can also be the cause, so check the files before using them
+                    // again.
+                    warn!(?err, ?retry, "could not update the thread search index");
+                    last_check = None;
+                    if Self::stopped(&mut pending, retry).await {
+                        break;
+                    }
+                    retry = (retry * 2).min(Self::VALIDATE_EVERY);
+                    continue;
                 }
-                retry = (retry * 2).min(Self::VALIDATE_EVERY);
-                continue;
             }
             retry = Self::FIRST_RETRY;
             if validate {
@@ -140,12 +149,87 @@ const STEP: i64 = 200_000;
 /// build that gave up would leave every search without an index until the next attempt.
 const BUSY_TIMEOUT: Duration = Duration::from_mins(10);
 
+/// Whether the worker keeps the segments open between updates.
+///
+/// Windows can't delete a file that is open. The messages that someone deleted would stay on disk
+/// until the update after the next one.
+const HOLD: bool = !cfg!(windows);
+
+/// The index as the last update left it.
+///
+/// Tantivy shares the memory map of a file for as long as something uses it. While this holds the
+/// segments, an update doesn't open their files again.
+#[derive(Debug)]
+pub(super) struct Held {
+    commit: Commit,
+    index: Index,
+    segments: Segments,
+    /// What each file looked like after the update.
+    files: Vec<(PathBuf, Stamp)>,
+}
+
+/// The size of a file and when its content last changed.
+type Stamp = (u64, SystemTime);
+
+impl Held {
+    /// Returns `None` if a file is missing, so that the next update opens the index and repairs it.
+    fn new(root: &Path, commit: Commit, index: Index, segments: Segments) -> Option<Self> {
+        let dir = commit.path(root);
+        let metas = index.load_metas().ok()?;
+        let components = metas.segments.iter().flat_map(|segment| {
+            [
+                SegmentComponent::Postings,
+                SegmentComponent::Positions,
+                SegmentComponent::Terms,
+                SegmentComponent::Store,
+                SegmentComponent::FastFields,
+                SegmentComponent::FieldNorms,
+            ]
+            .into_iter()
+            .chain(segment.has_deletes().then_some(SegmentComponent::Delete))
+            .map(|component| segment.relative_path(component))
+        });
+        // `Index` reads the list of managed files only once. Another daemon that writes to the
+        // index changes both of these.
+        let files = ["meta.json", ".managed.json"]
+            .map(PathBuf::from)
+            .into_iter()
+            .chain(components)
+            .map(|file| {
+                let path = dir.join(file);
+                let stamp = Self::stamp(&path)?;
+                Some((path, stamp))
+            })
+            .collect::<Option<_>>()?;
+        Some(Self {
+            commit,
+            index,
+            segments,
+            files,
+        })
+    }
+
+    fn stamp(path: &Path) -> Option<Stamp> {
+        let metadata = fs::metadata(path).ok()?;
+        Some((metadata.len(), metadata.modified().ok()?))
+    }
+
+    /// Whether the files are still the ones that the update left.
+    fn is_intact(&self) -> bool {
+        self.files.iter().all(|(path, stamp)| Self::stamp(path) == Some(*stamp))
+    }
+}
+
+/// Bring the index up to date. `held` is what the previous call returned.
+///
+/// Returns `None` if there is no index to keep open.
 pub(super) fn refresh(
     path: &Path,
     root: &Path,
     validate: bool,
     stop: &watch::Receiver<()>,
-) -> Result<(), Error> {
+    held: Option<Held>,
+) -> Result<Option<Held>, Error> {
     let lock = LockOptions {
         create: true,
         mode: LockMode::Exclusive,
@@ -154,13 +238,13 @@ pub(super) fn refresh(
     let _lock = match lock {
         Ok(lock) => lock,
         // Another daemon, which is about to exit, is updating the index.
-        Err(LockError::WouldBlock) => return Ok(()),
+        Err(LockError::WouldBlock) => return Ok(None),
         Err(err) => return Err(err.into()),
     };
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     Writer::configure(&conn)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
-    let result = update(&conn, root, validate, stop);
+    let result = update(&conn, root, validate, stop, held);
     if result.is_err() && Commit::read(&conn)?.is_none_or(|published| published.through == 0) {
         // Nobody can use what a failed build leaves behind, and the disk may be full of it.
         retire(root, None);
@@ -173,7 +257,8 @@ fn update(
     root: &Path,
     validate: bool,
     stop: &watch::Receiver<()>,
-) -> Result<(), Error> {
+    held: Option<Held>,
+) -> Result<Option<Held>, Error> {
     let (generation, through, ready): (i64, i64, bool) = conn.query_row(
         "SELECT generation, (SELECT seq FROM thread_search_head), search_index_ready
          FROM projection_state WHERE id=0",
@@ -181,29 +266,37 @@ fn update(
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     if !ready {
-        return Ok(());
+        return Ok(None);
     }
-    let current = Commit::read(conn)?.and_then(|published| {
-        let index = Index::open_in_dir(published.path(root)).ok()?;
-        if validate && !index.validate_checksum().ok()?.is_empty() {
-            return None;
-        }
-        // Opening the segments finds missing files between checksum passes.
-        let (held, _) = published.open(&index).ok()??;
-        (held.through <= through).then_some((published, held, index))
-    });
-    let (mut commit, index) = if let Some((published, held, index)) = current {
+    let published = Commit::read(conn)?;
+    // The checksums have to come from the files, so open them again to validate them.
+    let held = held
+        .filter(|held| !validate && published.as_ref() == Some(&held.commit) && held.is_intact());
+    let current = if let Some(held) = held {
+        Some((held.commit.clone(), held.commit, held.index, Some(held.segments)))
+    } else {
+        published.and_then(|published| {
+            let index = Index::open_in_dir(published.path(root)).ok()?;
+            if validate && !index.validate_checksum().ok()?.is_empty() {
+                return None;
+            }
+            // Opening the segments finds missing files between checksum passes.
+            let (held, segments) = published.open(&index).ok()??;
+            (held.through <= through).then_some((published, held, index, HOLD.then_some(segments)))
+        })
+    };
+    let (mut commit, index, mut segments) = if let Some((published, held, index, open)) = current {
         // The daemon can exit after Tantivy commits and before SQLite does.
         if held != published && !held.publish(conn)? {
-            return Ok(());
+            return Ok(None);
         }
-        (held, index)
+        (held, index, open)
     } else {
         // A damaged index, or one of another generation, takes space that the next one needs.
         retire(root, None);
         if through == 0 {
             conn.execute("DELETE FROM search_commit", [])?;
-            return Ok(());
+            return Ok(None);
         }
         let commit = Commit {
             directory: Uuid::now_v7(),
@@ -221,9 +314,9 @@ fn update(
             .create_in_dir(dir)?;
         // The id in SQLite is what ties a directory to this database.
         if !commit.publish(conn)? {
-            return Ok(());
+            return Ok(None);
         }
-        (commit, index)
+        (commit, index, None)
     };
     if commit.through < through {
         let mut writer = index.writer_with_num_threads::<TantivyDocument>(1, 32 * 1024 * 1024)?;
@@ -237,27 +330,32 @@ fn update(
                 remove_documents(conn, &writer, commit.through, next.through)?;
             }
             if !add_messages(conn, &writer, commit.through, next.through, stop)? {
-                return Ok(());
+                return Ok(None);
             }
             add_sessions(conn, &writer, commit.through, next.through)?;
             // A reset reuses sequence numbers. The rows are all from this generation if it is still
             // the current one after they were read.
             if !next.is_current(conn)? {
-                return Ok(());
+                return Ok(None);
             }
             let mut prepared = writer.prepare_commit()?;
             prepared.set_payload(&next.payload());
             prepared.commit()?;
             // Merges can take seconds, so readers get the commit first.
             if !next.publish(conn)? {
-                return Ok(());
+                return Ok(None);
             }
             commit = next;
         }
         writer.wait_merging_threads()?;
+        if HOLD {
+            // `segments` still holds the other files, so this opens only what the update wrote. The
+            // update is complete. If this fails, the next one opens the index again.
+            segments = commit.open(&index).ok().flatten().map(|(_, segments)| segments);
+        }
     }
     retire(root, Some(&commit));
-    Ok(())
+    Ok(segments.and_then(|segments| Held::new(root, commit, index, segments)))
 }
 
 impl Commit {
