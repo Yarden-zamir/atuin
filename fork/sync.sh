@@ -32,14 +32,20 @@ ensure_daemon_build() {
   status=$(atuin daemon status 2>&1 || true)
   [[ "$status" != *"Daemon running"* ]] && return 0
   runs_build && return 0
+  local launchd=
   if launchctl print "$agent" >/dev/null 2>&1; then
+    launchd=1
     launchctl kickstart -k "$agent"
   else
     atuin daemon restart
   fi
-  for _ in $(seq 20); do
+  for i in $(seq 20); do
     status=$(atuin daemon status 2>&1 || true)
     runs_build && return 0
+    # macOS can kill the first start after the binary was replaced ("Launch Constraint Violation"),
+    # and launchd then leaves the agent stopped. The next start works. Without -k, this does nothing
+    # to an agent that runs.
+    if [ -n "$launchd" ] && [ $((i % 5)) = 0 ]; then launchctl kickstart "$agent" || true; fi
     sleep 1
   done
   echo "the daemon does not run the installed build $build:" >&2
