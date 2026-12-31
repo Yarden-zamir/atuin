@@ -1187,19 +1187,31 @@ impl AiSessionDatabase {
         session: &HarnessSession,
         checkpoint: Checkpoint,
     ) -> Result<(), DbError> {
-        let (harness, session) = (session.harness as i64, session.session.to_string());
+        self.set_checkpoints([(session.clone(), checkpoint)]).await
+    }
+
+    /// Set the checkpoint of each session in one transaction.
+    pub async fn set_checkpoints(
+        &self,
+        checkpoints: impl IntoIterator<Item = (HarnessSession, Checkpoint)>,
+    ) -> Result<(), DbError> {
+        let checkpoints: Vec<_> = checkpoints.into_iter().collect();
         self.write(move |conn| {
-            query::query(
-                "INSERT OR REPLACE INTO checkpoints (harness, session_id, \"offset\", digest) \
-                 VALUES (?, ?, ?, ?)",
-            )
-            .bind(harness)
-            .bind(session)
-            // Both are kept bit for bit: a checkpoint may use every bit of either (opencode's
-            // packs two places into `at`, its top bit set).
-            .bind(checkpoint.at.cast_signed())
-            .bind(checkpoint.digest.cast_signed())
-            .execute(conn)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            for (session, checkpoint) in checkpoints {
+                query::query(
+                    "INSERT OR REPLACE INTO checkpoints (harness, session_id, \"offset\", digest) \
+                     VALUES (?, ?, ?, ?)",
+                )
+                .bind(session.harness as i64)
+                .bind(session.session.to_string())
+                // Both are kept bit for bit: a checkpoint may use every bit of either (opencode's
+                // packs two places into `at`, its top bit set).
+                .bind(checkpoint.at.cast_signed())
+                .bind(checkpoint.digest.cast_signed())
+                .execute(&tx)?;
+            }
+            tx.commit()?;
             Ok(())
         })
         .await

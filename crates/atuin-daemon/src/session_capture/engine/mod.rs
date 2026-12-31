@@ -17,6 +17,7 @@ use atuin_common::panic::PanicExt as _;
 use atuin_common::sync::BlockingPool;
 use futures::{FutureExt, Stream, StreamExt};
 use parking_lot::Mutex;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -45,6 +46,14 @@ const UNTIMED_GRACE: Duration = Duration::from_secs(5);
 /// How many times [`UNTIMED_GRACE`] rows wait for a timestamp at most while lines of other
 /// sessions keep coming, when none is waiting to be handled (see [`UNTIMED_GRACE`]).
 const UNTIMED_GRACE_BUSY: u32 = 12;
+
+/// How long captured lines wait for more, so that they are stored together. Each store commits to
+/// both databases, which writes far more than the rows themselves.
+const BATCH_WAIT: Duration = Duration::from_millis(200);
+
+/// How many rows are stored together at most. Shell history waits for the record store while a
+/// batch is written.
+const BATCH_ROWS: usize = 256;
 
 pub struct SessionCaptureEngine {
     listeners: Vec<JoinHandle<()>>,
@@ -128,23 +137,41 @@ async fn listen(
     // Sessions `events()` has just (re)opened, with the checkpoint each was handed: set before
     // the new read yields anything, so its first event finds it here.
     let opened: Opened = Arc::default();
+    let waiting = watch::Sender::new(false);
     let checkpoint = {
-        let (sink, opened) = (sink.clone(), opened.clone());
+        let (sink, opened, waiting) = (sink.clone(), opened.clone(), waiting.clone());
         move |id: &SessionId| {
             let (sink, opened, id) = (sink.clone(), opened.clone(), id.clone());
+            let waiting = waiting.subscribe();
             async move {
-                let from = checkpoint_of(&sink, kind, &id).await;
+                let from = checkpoint_once_stored(&sink, waiting, kind, &id).await;
                 opened.lock().insert(id, from);
                 from
             }
         }
     };
-    capture(kind, &sink, listener.events(since, checkpoint), &opened, UNTIMED_GRACE).await;
+    let events = listener.events(since, checkpoint);
+    capture(kind, &sink, events, &opened, &waiting, UNTIMED_GRACE).await;
     Ok(())
 }
 
+/// The checkpoint of a session that is about to be read, once no lines of `capture` wait to be
+/// stored (see [`Batch`]). The checkpoint is behind those lines until then. `capture` still stores
+/// them while its listener waits for this.
+async fn checkpoint_once_stored(
+    sink: &Sink,
+    mut waiting: watch::Receiver<bool>,
+    kind: HarnessKind,
+    id: &SessionId,
+) -> Option<Checkpoint> {
+    // An error means that `capture` ended, so nothing waits.
+    let _ = waiting.wait_for(|waiting| !waiting).await;
+    checkpoint_of(sink, kind, id).await
+}
+
 /// Capture every event of one harness's listener until it ends. Rows waiting for a timestamp
-/// are stored once their session has been quiet for `grace` (see [`UNTIMED_GRACE`]).
+/// are stored once their session has been quiet for `grace` (see [`UNTIMED_GRACE`]). `waiting` says
+/// whether lines wait to be stored (see [`Batch`]).
 ///
 /// A line whose capture panics is passed over, as a malformed one is: the rows of the session's
 /// next lines are stored, and checkpointed past it, so a restart doesn't panic on it again (but
@@ -154,6 +181,7 @@ async fn capture(
     sink: &Sink,
     events: impl Stream<Item = Result<SessionEvent<AnyMessage>, CaptureError>>,
     opened: &Opened,
+    waiting: &watch::Sender<bool>,
     grace: Duration,
 ) {
     futures::pin_mut!(events);
@@ -175,8 +203,13 @@ async fn capture(
     // content's first line may end past where the old content was read to).
     // ponytail: kept for every session seen, as `events()` keeps its handles.
     let mut reads: HashMap<SessionId, u32> = HashMap::new();
+    let mut batch = Batch::default();
 
     loop {
+        waiting.send_if_modified(|waiting| {
+            std::mem::replace(waiting, batch.due.is_some()) != batch.due.is_some()
+        });
+        let batch_due = batch.due;
         // When a session's rows waiting for a timestamp may be stored with capture time.
         let quiet_from = last_event;
         let due_of =
@@ -203,6 +236,10 @@ async fn capture(
                         std::panic::panic_any(super::hooks::INJECTED_PANIC);
                     }
                     let read = reads.insert(session.clone(), checkpoint.generation);
+                    // Setting up a session's bookkeeping reads what is stored of it.
+                    if opened.is_some() || read.is_some_and(|read| read != checkpoint.generation) {
+                        batch.store(sink, &enricher, &mut stuck, &mut held).await;
+                    }
                     if let Some(from) = opened {
                         let start = Start::of(from, checkpoint);
                         // A new read retries whatever a failed append lost.
@@ -221,7 +258,10 @@ async fn capture(
                         return;
                     }
                     untimed.remove(&session);
-                    store(sink, &enricher, &mut stuck, &mut held, &session, rows, checkpoint).await;
+                    batch.push(session.clone(), rows, checkpoint);
+                    if batch.is_due() {
+                        batch.store(sink, &enricher, &mut stuck, &mut held).await;
+                    }
                 };
                 if let Err(panic) = AssertUnwindSafe(line).catch_unwind().await {
                     tracing::error!(
@@ -234,13 +274,20 @@ async fn capture(
                     // up again from what the sidecar holds of the session, whichever read of its
                     // transcript this is, as the lines after this one follow what is stored. Rows
                     // waiting for a timestamp are stored first, as on a restart.
+                    batch.store(sink, &enricher, &mut stuck, &mut held).await;
                     untimed.remove(&session);
                     let rows = enricher.finish(&session);
                     hold(sink, &mut held, &session, rows).await;
                     warm(sink, &mut enricher, &session, Start::Resumed).await;
                 }
             }
+            () = tokio::time::sleep_until(batch_due.unwrap_or_else(Instant::now)),
+                if batch_due.is_some() =>
+            {
+                batch.store(sink, &enricher, &mut stuck, &mut held).await;
+            }
             () = tokio::time::sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
+                batch.store(sink, &enricher, &mut stuck, &mut held).await;
                 let now = Instant::now();
                 let quiet: Vec<SessionId> =
                     untimed.iter().filter(|(_, (seen, _))| due_of(*seen) <= now).map(|(s, _)| s.clone()).collect();
@@ -250,6 +297,66 @@ async fn capture(
                     store(sink, &enricher, &mut stuck, &mut held, &session, rows, checkpoint).await;
                 }
             }
+        }
+    }
+    batch.store(sink, &enricher, &mut stuck, &mut held).await;
+}
+
+/// Captured lines that wait to be stored together. A restart reads them again, because the
+/// checkpoints of their sessions only move once they are stored.
+#[derive(Default)]
+struct Batch {
+    rows: Vec<Message>,
+    /// The session of each line, how many of `rows` it made, and the checkpoint past it.
+    lines: Vec<(SessionId, usize, Checkpoint)>,
+    /// When to store them. `None` while there are none.
+    due: Option<Instant>,
+}
+
+impl Batch {
+    fn push(&mut self, session: SessionId, rows: Vec<Message>, checkpoint: Checkpoint) {
+        self.due.get_or_insert_with(|| Instant::now() + BATCH_WAIT);
+        self.lines.push((session, rows.len(), checkpoint));
+        self.rows.extend(rows);
+    }
+
+    fn is_due(&self) -> bool {
+        self.rows.len() >= BATCH_ROWS || self.due.is_some_and(|due| due <= Instant::now())
+    }
+
+    /// Store the lines, and leave the batch empty.
+    async fn store(
+        &mut self,
+        sink: &Sink,
+        enricher: &MessageEnricher,
+        stuck: &mut HashSet<SessionId>,
+        held: &mut Held,
+    ) {
+        let Self { rows, lines, .. } = std::mem::take(self);
+        // The rows that a session holds go before its new ones, which `store` sees to.
+        if lines.len() > 1 && !lines.iter().any(|(session, ..)| held.contains_key(session)) {
+            match append_all(sink, rows.clone()).await {
+                Ok(_) => {
+                    let checkpoints: HashMap<_, _> = lines
+                        .into_iter()
+                        .filter(|(session, ..)| !stuck.contains(session))
+                        .map(|(session, _, checkpoint)| (enricher.handle(&session), checkpoint))
+                        .collect();
+                    if let Err(e) = sink.sidecar.set_checkpoints(checkpoints).await {
+                        tracing::warn!(?e, "failed to record ai-session checkpoints");
+                    }
+                    return;
+                }
+                // One row can be the cause, so find out which sessions it affects.
+                Err(e) => {
+                    tracing::warn!(?e, "failed to capture ai-session messages; storing each alone");
+                }
+            }
+        }
+        let mut rows = rows.into_iter();
+        for (session, count, checkpoint) in lines {
+            let rows = rows.by_ref().take(count).collect();
+            store(sink, enricher, stuck, held, &session, rows, checkpoint).await;
         }
     }
 }
@@ -313,7 +420,7 @@ async fn hold(sink: &Sink, held: &mut Held, session: &SessionId, rows: Vec<Messa
 /// append failed, or the session holds rows no read can bring back ([`Held`]), which are retried
 /// first.
 ///
-/// A row refused because the store is unavailable (see [`Sink::append`]) pauses the listener
+/// A row refused because the store is unavailable (see [`Sink::append_live`]) pauses the listener
 /// until the store is ready again (a rebuild succeeding), then is retried, so the line is neither
 /// lost nor checkpointed past meanwhile. Should the store stay unavailable, a restart re-reads it
 /// from the checkpoint.
@@ -338,8 +445,6 @@ pub(super) async fn store(
     if stuck.contains(session) || held.contains_key(session) {
         return;
     }
-    // ponytail: one checkpoint write per row; batch per session on idle if it shows up in
-    // profiles.
     if let Err(e) = sink.sidecar.set_checkpoint(&enricher.handle(session), checkpoint).await {
         tracing::warn!(?e, "failed to record ai-session checkpoint");
     }
@@ -348,9 +453,14 @@ pub(super) async fn store(
 /// Append `msg`, waiting (not retrying hot) for the store to be ready whenever it is refused as
 /// unavailable. Gives up only if the store's state can no longer change (the facade is gone).
 pub(super) async fn append(sink: &Sink, msg: Message) -> Result<Appended, AppendError> {
+    Ok(append_all(sink, vec![msg]).await?[0])
+}
+
+/// [`append`] all of `msgs`, or none.
+async fn append_all(sink: &Sink, msgs: Vec<Message>) -> Result<Vec<Appended>, AppendError> {
     let mut state = sink.state.clone();
     loop {
-        match sink.append(msg.clone()).await {
+        match sink.append_live(msgs.clone()).await {
             Err(AppendError::Unavailable) => {
                 tracing::debug!("ai-session store unavailable; capture paused until it is ready");
                 if state.wait_for(|state| *state == StoreState::Ready).await.is_err() {
@@ -672,7 +782,8 @@ mod tests {
         let sent = Instant::now();
 
         let opened = Opened::default();
-        let run = capture(HarnessKind::ClaudeCode, &sink, rx, &opened, GRACE);
+        let waiting = watch::Sender::new(false);
+        let run = capture(HarnessKind::ClaudeCode, &sink, rx, &opened, &waiting, GRACE);
         let check = async {
             let row = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
@@ -713,7 +824,8 @@ mod tests {
         tx.unbounded_send(event("s1", 40, &title("mine"))).unwrap();
 
         let opened = Opened::default();
-        let run = capture(HarnessKind::ClaudeCode, &sink, rx, &opened, GRACE);
+        let waiting = watch::Sender::new(false);
+        let run = capture(HarnessKind::ClaudeCode, &sink, rx, &opened, &waiting, GRACE);
         let feed = async {
             // Another session's lines, well past the grace period.
             for n in 0..8 {
@@ -732,6 +844,106 @@ mod tests {
         let u1 = rows.iter().find(|row| row.source_id.as_ref() == "u1").expect("u1 stored");
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| row.timestamp == u1.timestamp), "{rows:?}");
+    }
+
+    /// Counts the pushes to the record store, and panics the first `fail` of them.
+    #[derive(Debug, Default)]
+    struct Pushes {
+        count: AtomicUsize,
+        fail: usize,
+    }
+
+    impl super::super::hooks::Hooks for Pushes {
+        fn at(
+            &self,
+            point: super::super::hooks::Point,
+        ) -> futures::future::BoxFuture<'_, super::super::hooks::Fault> {
+            use super::super::hooks::{Fault, Point};
+
+            let panic = point == Point::CapturePushing
+                && self.count.fetch_add(1, Ordering::SeqCst) < self.fail;
+            Box::pin(async move {
+                if panic {
+                    Fault::Panic
+                } else {
+                    Fault::None
+                }
+            })
+        }
+    }
+
+    /// Lines that are ready together are stored together. If that fails, each is stored alone, so
+    /// that only a line that fails again holds its session's checkpoint back.
+    #[rstest]
+    #[case::together(0, 2, [Some(at(298)), Some(at(299))])]
+    #[case::one_failure(1, 1 + 256 + 1, [Some(at(298)), Some(at(299))])]
+    #[case::a_line_that_fails_alone(2, 1 + 256 + 1, [None, Some(at(299))])]
+    #[tokio::test]
+    async fn a_backlog_is_stored_in_batches(
+        #[case] fail: usize,
+        #[case] pushes: usize,
+        #[case] checkpoints: [Option<Checkpoint>; 2],
+    ) {
+        const LINES: u64 = 300;
+        let mut sink = sink().await;
+        let counted = Arc::new(Pushes {
+            fail,
+            ..Pushes::default()
+        });
+        sink.hooks = Some(counted.clone());
+        let name = |n: u64| SessionId::from(format!("s{}", n % 2));
+        let events = (0..LINES).map(|n| {
+            Ok(SessionEvent {
+                session: name(n),
+                checkpoint: at(n),
+                message: AnyMessage::Ccode(
+                    serde_json::from_str(&turn(&format!("u{n}"), None, 1)).unwrap(),
+                ),
+            })
+        });
+        let waiting = watch::Sender::new(false);
+        let events = futures::stream::iter(events);
+        let opened = Opened::default();
+        capture(HarnessKind::ClaudeCode, &sink, events, &opened, &waiting, UNTIMED_GRACE).await;
+
+        assert_eq!(counted.count.load(Ordering::SeqCst), pushes);
+        let mut stored = 0;
+        for (n, checkpoint) in (0..).zip(checkpoints) {
+            let handle = handle_of(HarnessKind::ClaudeCode, &name(n));
+            assert_eq!(sink.sidecar.checkpoint(&handle).await.unwrap(), checkpoint);
+            let rows: Vec<Message> =
+                futures::TryStreamExt::try_collect(sink.sidecar.messages(&handle)).await.unwrap();
+            stored += rows.len();
+        }
+        assert_eq!(stored, 300 - fail.saturating_sub(1));
+    }
+
+    /// A line is not held back until another one comes, and a session that is read again meanwhile
+    /// starts after it.
+    #[rstest]
+    #[tokio::test]
+    async fn a_session_read_again_starts_after_the_lines_that_waited() {
+        let sink = sink().await;
+        let session = SessionId::from("s1".to_owned());
+        let waiting = watch::Sender::new(false);
+        let message = AnyMessage::Ccode(serde_json::from_str(&turn("u1", None, 1)).unwrap());
+        let line = futures::stream::iter([Ok(SessionEvent {
+            session: session.clone(),
+            checkpoint: at(40),
+            message,
+        })]);
+        let from = Mutex::new(None);
+        let again = futures::stream::once(async {
+            let receiver = waiting.subscribe();
+            assert!(*receiver.borrow(), "the line waits");
+            let kind = HarnessKind::ClaudeCode;
+            *from.lock() = checkpoint_once_stored(&sink, receiver, kind, &session).await;
+        })
+        .filter_map(|()| futures::future::ready(None));
+        let (events, opened) = (line.chain(again), Opened::default());
+        let run = capture(HarnessKind::ClaudeCode, &sink, events, &opened, &waiting, UNTIMED_GRACE);
+        tokio::time::timeout(Duration::from_secs(30), run).await.expect("capture hangs");
+        assert_eq!(*from.lock(), Some(at(40)));
     }
 
     /// Panics the handling of the first line capture handles.
@@ -776,7 +988,9 @@ mod tests {
         }
         drop(tx);
 
-        capture(HarnessKind::ClaudeCode, &sink, rx, &Opened::default(), UNTIMED_GRACE).await;
+        let waiting = watch::Sender::new(false);
+        capture(HarnessKind::ClaudeCode, &sink, rx, &Opened::default(), &waiting, UNTIMED_GRACE)
+            .await;
         assert_eq!(stored(&sink).await, ["u2"]);
         assert_eq!(sink.sidecar.checkpoint(&handle).await.unwrap(), Some(at(200)));
     }
@@ -823,7 +1037,8 @@ mod tests {
         drop(tx);
         let opened = Opened::default();
         opened.lock().insert(session.clone(), Some(at(100)));
-        capture(HarnessKind::ClaudeCode, &sink, rx, &opened, UNTIMED_GRACE).await;
+        let waiting = watch::Sender::new(false);
+        capture(HarnessKind::ClaudeCode, &sink, rx, &opened, &waiting, UNTIMED_GRACE).await;
 
         let ids = stored(&sink).await;
         let titles = ids.iter().filter(|id| id.starts_with(SYNTHETIC)).count();
@@ -1070,7 +1285,8 @@ mod tests {
                 message: AnyMessage::Ccode(ev.message),
             })
         });
-        let run = capture(HarnessKind::ClaudeCode, &sink, events, &opened, UNTIMED_GRACE);
+        let waiting = watch::Sender::new(false);
+        let run = capture(HarnessKind::ClaudeCode, &sink, events, &opened, &waiting, UNTIMED_GRACE);
         let check = async {
             let settle = |want: usize| {
                 let sink = &sink;

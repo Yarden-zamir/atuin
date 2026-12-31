@@ -106,7 +106,7 @@ enum PendingProjection {
 
 /// Capture's locks, as [`Sink::lock_ready`] takes them: the record being pushed or pushed but
 /// not projected yet, and the sidecar's local projection lock. Owned, so a capture can hand them
-/// to the task that finishes it (see [`Sink::append`]).
+/// to the task that finishes it (see [`Sink::append_live`]).
 type CaptureLocks =
     (tokio::sync::OwnedMutexGuard<PendingProjection>, tokio::sync::OwnedMutexGuard<()>);
 
@@ -222,7 +222,8 @@ impl Sink {
         self.tools != ToolCapture::Names
     }
 
-    /// Persist and project `msg`, unless its logical message is already projected.
+    /// Persist and project each of `msgs`, in order, unless its logical message is already
+    /// projected. They are stored together or not at all.
     ///
     /// Only while the store is [`StoreState::Ready`]: this waits out a rebuild, and refuses with
     /// [`AppendError::Unavailable`] (writing nothing) while the store is unavailable, as the
@@ -235,13 +236,9 @@ impl Sink {
     /// pending, so the next capture of the line would find it missing from the sidecar and push
     /// it again; stopped once policy forgot a credential command waiting for its output, the
     /// output appended again would be kept.)
-    pub(crate) async fn append(&self, msg: Message) -> Result<Appended, AppendError> {
-        let appended = self.append_live(vec![msg]).await?;
-        Ok(appended[0])
-    }
-
-    /// [`Self::append_all`] for rows captured as they happen, which an import's aren't: each thread
-    /// one written since capture started is stored new in may be shared.
+    ///
+    /// Unlike the rows of [`Self::append_all`], these are captured as they happen: each thread one
+    /// written since capture started is stored new in may be shared.
     pub(crate) async fn append_live(
         &self,
         msgs: Vec<Message>,
@@ -249,8 +246,15 @@ impl Sink {
         self.append_from(Origin::Live, msgs).await
     }
 
-    /// [`Self::append`] each of `msgs`, in order (each session's lines as they come): their
-    /// records pushed in one transaction and projected in another, as an import needs to be
+    /// [`Self::append_live`] one message.
+    #[cfg(test)]
+    pub(crate) async fn append(&self, msg: Message) -> Result<Appended, AppendError> {
+        let appended = self.append_live(vec![msg]).await?;
+        Ok(appended[0])
+    }
+
+    /// Store `msgs` as [`Self::append_live`] does, in order (each session's lines as they come):
+    /// their records pushed in one transaction and projected in another, as an import needs to be
     /// quick. Returns what became of each.
     pub(crate) async fn append_all(
         &self,
@@ -960,8 +964,8 @@ pub(crate) enum StoreState {
     /// The sidecar holds every record: capture (when enabled) and import are running.
     Ready,
     /// Opening or reprojecting the store failed; capture and import are refused (see
-    /// [`Sink::append`]) until restart, or, once startup recovery had succeeded, until a rebuild
-    /// succeeds.
+    /// [`Sink::append_live`]) until restart, or, once startup recovery had succeeded, until a
+    /// rebuild succeeds.
     Unavailable,
 }
 
@@ -1284,8 +1288,8 @@ impl AiHarnessSessionCapture {
         // unavailable by the time this looks.) From then on it follows the setting
         // ([`Self::set_capture`]), so turning it on or off takes effect without a restart.
         // Stopping aborts the listeners mid-read, as a restart does: an append runs to the end on
-        // its own (see [`Sink::append`]), and the checkpoint never passes a line not stored, so
-        // turning capture back on reads again whatever was not. Rows a listener holds in memory
+        // its own (see [`Sink::append_live`]), and the checkpoint never passes a line not stored,
+        // so turning capture back on reads again whatever was not. Rows a listener holds in memory
         // for a transcript replaced under it ([`engine::Held`]) go with it, as on a restart.
         let capture = capture.into();
         let enabled = capture.0.subscribe();
