@@ -121,7 +121,10 @@ impl SqliteStore {
     }
 
     async fn from_builder(builder: SqliteBuilder<'_>, timeout: Duration) -> Result<Self> {
-        let sqlite = builder.timeout(timeout).open().await?;
+        // The pool replaces its connections as they age. On a store of many gigabytes, `PRAGMA
+        // optimize` can hold the write lock for longer than capture and shell history wait for it.
+        // Every query that filters by host and tag has one index that fits, so none needs it.
+        let sqlite = builder.timeout(timeout).optimize_on_close(false).open().await?;
 
         Self::setup_db(sqlite.pool()).await?;
 
